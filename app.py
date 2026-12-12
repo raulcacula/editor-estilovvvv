@@ -149,7 +149,7 @@ async def editar(clipe: UploadFile = File(...), exemplo: UploadFile | None = Fil
     with open(caminho_plano, "w", encoding="utf-8") as f:
         json.dump(plano, f, ensure_ascii=False, indent=2)
     saida = os.path.join(pasta, "final.mp4")
-            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderizar.py"),
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderizar.py"),
                         caminho_clipe, caminho_plano, "--saida", saida, "--qualidade", qualidade],
                        capture_output=True, text=True)
     if r.returncode != 0:
