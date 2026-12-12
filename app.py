@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medir_exemplo as medir  # noqa: E402
 
 app = FastAPI(title="Editor com estilo")
@@ -149,7 +149,7 @@ async def editar(clipe: UploadFile = File(...), exemplo: UploadFile | None = Fil
     with open(caminho_plano, "w", encoding="utf-8") as f:
         json.dump(plano, f, ensure_ascii=False, indent=2)
     saida = os.path.join(pasta, "final.mp4")
-    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "scripts", "renderizar.py"),
+            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderizar.py"),
                         caminho_clipe, caminho_plano, "--saida", saida, "--qualidade", qualidade],
                        capture_output=True, text=True)
     if r.returncode != 0:
