@@ -8,8 +8,6 @@ import tempfile
 import threading
 import uuid
 
-import cv2
-import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -100,8 +98,9 @@ def processar(tarefa_id, caminho_clipe, caminho_exemplo, pedido, qualidade):
     try:
         tarefa["status"] = "processando"
         fps, cin, _ = medir.ler(caminho_clipe)
+        duracao_clipe = len(cin) / fps
         cortes_usuario = [c / fps for c in medir.achar_cortes(cin, fps)[1:]]
-        registrar(tarefa, f"Clipe: {len(cin) / fps:.2f}s, {len(cortes_usuario) + 1} planos")
+        registrar(tarefa, f"Clipe: {duracao_clipe:.2f}s, {len(cortes_usuario) + 1} planos")
 
         plano = None
         if caminho_exemplo:
@@ -130,9 +129,13 @@ def processar(tarefa_id, caminho_clipe, caminho_exemplo, pedido, qualidade):
             plano = plano_do_preset(cortes_usuario, nome)
             registrar(tarefa, f"Sem exemplo: preset '{nome}' (aproximação)")
 
+        # remove efeitos que começam ou terminam depois do fim do clipe
+        plano["efeitos"] = [e for e in plano["efeitos"]
+                            if e["inicio"] + e["duracao"] <= duracao_clipe + 0.05]
+
         if not plano["efeitos"]:
             tarefa["status"] = "erro"
-            tarefa["erro"] = "nenhum efeito foi escolhido para este clipe"
+            tarefa["erro"] = "nenhum efeito cabe dentro deste clipe"
             return
 
         caminho_plano = os.path.join(pasta, "plano.json")
