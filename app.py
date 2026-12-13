@@ -1,10 +1,12 @@
-"""Serviço de edição: recebe o clipe (já cortado), um exemplo opcional e um pedido,
-mede o exemplo, monta um plano de efeitos e devolve o vídeo renderizado."""
+"""Serviço de edição em segundo plano: recebe os arquivos, devolve um número de tarefa
+e processa sem manter a conexão aberta."""
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 
 import cv2
 import numpy as np
@@ -18,8 +20,11 @@ import medir_exemplo as medir  # noqa: E402
 app = FastAPI(title="Editor com estilo")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
+TAREFAS = {}
+PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
+RENDERIZADOR = os.path.join(PASTA_BASE, "renderizar.py")
+
 PRESETS = {
-    # usados quando não há exemplo: valores aproximados, sinalizados ao usuário
     "rapido": {"zoom": 0.05, "shake": 0.01, "flash": 0.6, "a_cada": 1},
     "suave": {"zoom": 0.02, "shake": 0.0, "flash": 0.0, "a_cada": 2},
     "impacto": {"zoom": 0.08, "shake": 0.015, "flash": 0.8, "a_cada": 1},
@@ -39,15 +44,13 @@ def escolher_preset(pedido):
 
 
 def plano_do_exemplo(perfil, cortes_usuario, pedido):
-    """Copia, para cada corte do usuário, o efeito medido no exemplo no mesmo ciclo."""
     cortes_ex = perfil["efeitos_por_corte"]
     if not cortes_ex:
         return None
     efeitos = []
     for i, t in enumerate(cortes_usuario):
         ref = cortes_ex[i % len(cortes_ex)]
-        curva = ref["curva_zoom"]
-        zoom_max = max((p["escala"] for p in curva), default=1.0) - 1.0
+        zoom_max = max((p["escala"] for p in ref["curva_zoom"]), default=1.0) - 1.0
         if zoom_max > 0.005:
             efeitos.append({"tipo": "zoom", "inicio": t, "duracao": 0.35,
                             "intensidade": round(min(zoom_max, 0.12), 3),
@@ -56,12 +59,12 @@ def plano_do_exemplo(perfil, cortes_usuario, pedido):
             efeitos.append({"tipo": "shake", "inicio": t, "duracao": 0.35,
                             "intensidade": round(min(ref["shake_pct"] / 100, 0.03), 4),
                             "motivo": f"shake medido no exemplo, corte {ref['corte']}"})
-    # flashes: copiados pelo corte do exemplo a que pertencem, na mesma posição relativa
     for i, t in enumerate(cortes_usuario):
         dono = i % len(cortes_ex)
         for ev in perfil["flashes"]:
             if ev.get("corte_idx") == dono and ev.get("apos_corte_s") is not None:
-                efeitos.append({"tipo": "flash", "inicio": round(t + ev["apos_corte_s"], 3), "duracao": 0.12,
+                efeitos.append({"tipo": "flash", "inicio": round(t + ev["apos_corte_s"], 3),
+                                "duracao": 0.12,
                                 "intensidade": round(min(max(ev["intensidade"] / 255, 0.2), 1.0), 3),
                                 "motivo": "flash medido no exemplo"})
     return {"resumo": "cortes do usuário com efeitos copiados do exemplo", "origem": "exemplo",
@@ -87,76 +90,120 @@ def plano_do_preset(cortes_usuario, nome):
             "efeitos": efeitos, "justificativa": "Sem vídeo de exemplo: usado preset aproximado."}
 
 
+def registrar(tarefa, mensagem):
+    tarefa["log"].append(mensagem)
+
+
+def processar(tarefa_id, caminho_clipe, caminho_exemplo, pedido, qualidade):
+    tarefa = TAREFAS[tarefa_id]
+    pasta = tarefa["pasta"]
+    try:
+        tarefa["status"] = "processando"
+        fps, cin, _ = medir.ler(caminho_clipe)
+        cortes_usuario = [c / fps for c in medir.achar_cortes(cin, fps)[1:]]
+        registrar(tarefa, f"Clipe: {len(cin) / fps:.2f}s, {len(cortes_usuario) + 1} planos")
+
+        plano = None
+        if caminho_exemplo:
+            fps_e, cin_e, _ = medir.ler(caminho_exemplo)
+            cortes_ex = medir.achar_cortes(cin_e, fps_e)
+            perfil = {"efeitos_por_corte": [], "flashes": medir.flashes(cin_e, fps_e)}
+            for k, inicio in enumerate(cortes_ex):
+                curva, dx, dy = medir.medir_corte(cin_e, inicio, fps_e)
+                perfil["efeitos_por_corte"].append({
+                    "corte": k + 1, "instante": round(inicio / fps_e, 3),
+                    "curva_zoom": curva, "shake_pct": medir.shake(dx, dy, medir.LARGURA)})
+            for ev in perfil["flashes"]:
+                donos = [k for k, c in enumerate(perfil["efeitos_por_corte"]) if c["instante"] <= ev["instante"]]
+                if donos:
+                    ev["corte_idx"] = donos[-1]
+                    ev["apos_corte_s"] = round(ev["instante"] - perfil["efeitos_por_corte"][donos[-1]]["instante"], 3)
+                else:
+                    ev["corte_idx"] = None
+                    ev["apos_corte_s"] = None
+            plano = plano_do_exemplo(perfil, cortes_usuario, pedido)
+            registrar(tarefa, f"Exemplo: {len(cortes_ex)} cortes, {len(perfil['flashes'])} flashes medidos")
+            if plano is None:
+                registrar(tarefa, "Exemplo sem cortes medidos: usando preset.")
+        if plano is None:
+            nome = escolher_preset(pedido)
+            plano = plano_do_preset(cortes_usuario, nome)
+            registrar(tarefa, f"Sem exemplo: preset '{nome}' (aproximação)")
+
+        if not plano["efeitos"]:
+            tarefa["status"] = "erro"
+            tarefa["erro"] = "nenhum efeito foi escolhido para este clipe"
+            return
+
+        caminho_plano = os.path.join(pasta, "plano.json")
+        with open(caminho_plano, "w", encoding="utf-8") as f:
+            json.dump(plano, f, ensure_ascii=False, indent=2)
+        tarefa["plano"] = plano
+
+        saida = os.path.join(pasta, "final.mp4")
+        r = subprocess.run([sys.executable, RENDERIZADOR, caminho_clipe, caminho_plano,
+                            "--saida", saida, "--qualidade", qualidade],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            tarefa["status"] = "erro"
+            tarefa["erro"] = "falha na renderização: " + (r.stdout + r.stderr)[-500:]
+            return
+
+        registrar(tarefa, f"Renderizado em {qualidade}: {len(plano['efeitos'])} efeitos aplicados")
+        tarefa["saida"] = saida
+        tarefa["status"] = "pronto"
+    except SystemExit as e:
+        tarefa["status"] = "erro"
+        tarefa["erro"] = str(e)
+    except Exception as e:
+        tarefa["status"] = "erro"
+        tarefa["erro"] = f"erro inesperado: {e}"
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
 
 
-@app.post("/editar")
-async def editar(clipe: UploadFile = File(...), exemplo: UploadFile | None = File(None),
-                 pedido: str = Form(""), qualidade: str = Form("720p")):
+@app.post("/jobs")
+async def criar_job(clipe: UploadFile = File(...), exemplo: UploadFile | None = File(None),
+                    pedido: str = Form(""), qualidade: str = Form("720p")):
     if qualidade not in ("720p", "4k"):
         return JSONResponse({"erro": "qualidade deve ser 720p ou 4k"}, status_code=400)
-    pasta = tempfile.mkdtemp()
+    tarefa_id = uuid.uuid4().hex[:12]
+    pasta = tempfile.mkdtemp(prefix=f"job_{tarefa_id}_")
     caminho_clipe = os.path.join(pasta, "clipe.mp4")
     with open(caminho_clipe, "wb") as f:
         f.write(await clipe.read())
-
-    try:
-        fps, cin, _ = medir.ler(caminho_clipe)
-    except SystemExit as e:
-        return JSONResponse({"erro": f"não consegui ler o clipe: {e}"}, status_code=400)
-    cortes_usuario = [c / fps for c in medir.achar_cortes(cin, fps)[1:]]
-    log = [f"Clipe: {len(cin)/fps:.2f}s, {len(cortes_usuario)+1} planos"]
-
-    plano = None
+    caminho_exemplo = None
     if exemplo is not None and exemplo.filename:
-        caminho_ex = os.path.join(pasta, "exemplo.mp4")
-        with open(caminho_ex, "wb") as f:
+        caminho_exemplo = os.path.join(pasta, "exemplo.mp4")
+        with open(caminho_exemplo, "wb") as f:
             f.write(await exemplo.read())
-        fps_e, cin_e, _ = medir.ler(caminho_ex)
-        cortes_ex = medir.achar_cortes(cin_e, fps_e)
-        perfil = {
-            "efeitos_por_corte": [],
-            "flashes": medir.flashes(cin_e, fps_e),
-        }
-        for k, inicio in enumerate(cortes_ex):
-            curva, dx, dy = medir.medir_corte(cin_e, inicio, fps_e)
-            perfil["efeitos_por_corte"].append({
-                "corte": k + 1, "instante": round(inicio / fps_e, 3),
-                "curva_zoom": curva, "shake_pct": medir.shake(dx, dy, medir.LARGURA)})
-        for ev in perfil["flashes"]:
-            donos = [k for k, c in enumerate(perfil["efeitos_por_corte"]) if c["instante"] <= ev["instante"]]
-            if donos:
-                ev["corte_idx"] = donos[-1]
-                ev["apos_corte_s"] = round(ev["instante"] - perfil["efeitos_por_corte"][donos[-1]]["instante"], 3)
-            else:
-                ev["corte_idx"] = None
-                ev["apos_corte_s"] = None
-        plano = plano_do_exemplo(perfil, cortes_usuario, pedido)
-        log.append(f"Exemplo: {len(cortes_ex)} cortes, {len(perfil['flashes'])} flashes medidos")
-        if plano is None:
-            log.append("Exemplo sem cortes medidos: usando preset.")
-    if plano is None:
-        nome = escolher_preset(pedido)
-        plano = plano_do_preset(cortes_usuario, nome)
-        log.append(f"Sem exemplo: preset '{nome}' (aproximação)")
 
-    if not plano["efeitos"]:
-        return JSONResponse({"erro": "nenhum efeito foi escolhido para este clipe", "log": log}, status_code=422)
+    TAREFAS[tarefa_id] = {"status": "na_fila", "log": [], "erro": None, "plano": None,
+                          "saida": None, "pasta": pasta}
+    threading.Thread(target=processar,
+                     args=(tarefa_id, caminho_clipe, caminho_exemplo, pedido, qualidade),
+                     daemon=True).start()
+    return {"job_id": tarefa_id, "status": "na_fila"}
 
-    caminho_plano = os.path.join(pasta, "plano.json")
-    with open(caminho_plano, "w", encoding="utf-8") as f:
-        json.dump(plano, f, ensure_ascii=False, indent=2)
-    saida = os.path.join(pasta, "final.mp4")
-    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderizar.py"),
-                        caminho_clipe, caminho_plano, "--saida", saida, "--qualidade", qualidade],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        return JSONResponse({"erro": "falha na renderização", "detalhe": (r.stdout + r.stderr)[-800:],
-                             "log": log}, status_code=500)
-    log.append(f"Renderizado em {qualidade}: {len(plano['efeitos'])} efeitos aplicados")
-    return FileResponse(saida, media_type="video/mp4", filename="edit_final.mp4",
-                        headers={"X-Log": json.dumps(log, ensure_ascii=False),
-                                 "X-Plano": json.dumps(plano, ensure_ascii=False)[:4000],
-                                 "Access-Control-Expose-Headers": "X-Log, X-Plano"})
+
+@app.get("/jobs/{tarefa_id}")
+def status_job(tarefa_id: str):
+    tarefa = TAREFAS.get(tarefa_id)
+    if tarefa is None:
+        return JSONResponse({"erro": "tarefa não encontrada"}, status_code=404)
+    resumo = None
+    if tarefa["plano"]:
+        resumo = {"resumo": tarefa["plano"]["resumo"], "origem": tarefa["plano"]["origem"],
+                  "efeitos": len(tarefa["plano"]["efeitos"])}
+    return {"status": tarefa["status"], "log": tarefa["log"], "erro": tarefa["erro"], "plano": resumo}
+
+
+@app.get("/jobs/{tarefa_id}/video")
+def video_job(tarefa_id: str):
+    tarefa = TAREFAS.get(tarefa_id)
+    if tarefa is None or tarefa["status"] != "pronto":
+        return JSONResponse({"erro": "vídeo ainda não está pronto"}, status_code=409)
+    return FileResponse(tarefa["saida"], media_type="video/mp4", filename="edit_final.mp4")
